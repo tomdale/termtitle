@@ -1,0 +1,16 @@
+[package]
+name = "termtitle"
+version = "0.1.0"
+edition = "2021"
+description = "Intelligently sets terminal window/tab/session titles based on configurable rules"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+serde_json = "1"
+base64 = "0.22"
+directories = "5"
+
+[dev-dependencies]
+tempfile = "3"
