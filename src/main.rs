@@ -4,7 +4,6 @@ mod config;
 mod osc;
 mod providers;
 mod rules;
-mod state;
 mod template;
 
 use clap::{Parser, Subcommand};
@@ -13,7 +12,6 @@ use std::path::PathBuf;
 
 use config::Config;
 use osc::{set_titles, TitleTarget};
-use state::State;
 
 #[derive(Parser)]
 #[command(name = "termtitle")]
@@ -36,9 +34,6 @@ enum Commands {
         /// Show verbose output
         #[arg(short, long)]
         verbose: bool,
-        /// Force update even if cached
-        #[arg(short, long)]
-        force: bool,
     },
     /// Reset title to default
     Reset,
@@ -89,7 +84,7 @@ fn main() {
 
     match cli.command {
         Commands::Hook { shell } => cmd_hook(&shell),
-        Commands::Apply { verbose, force } => cmd_apply(verbose, force),
+        Commands::Apply { verbose } => cmd_apply(verbose),
         Commands::Reset => cmd_reset(),
         Commands::Config { edit, path } => cmd_config(edit, path),
         Commands::Inspect => cmd_inspect(),
@@ -139,35 +134,14 @@ _termtitle_hook"#
 }
 
 /// Apply title based on rules
-fn cmd_apply(verbose: bool, force: bool) {
+fn cmd_apply(verbose: bool) {
     let config = Config::load();
     let cwd = get_cwd();
 
     let result = rules::evaluate(&config, &cwd);
 
-    // Check cache unless forced
-    if !force {
-        if let Some(cached) = State::load() {
-            if cached.matches(&cwd.to_string_lossy(), &result.title) {
-                if verbose {
-                    eprintln!("Title unchanged (cached): {}", result.title);
-                }
-                return;
-            }
-        }
-    }
-
-    // Set the title
     let output = set_titles(&result.targets, &result.title);
     print!("{}", output);
-
-    // Save state
-    let state = State {
-        cwd: cwd.to_string_lossy().to_string(),
-        title: result.title.clone(),
-        content_hash: None,
-    };
-    let _ = state.save();
 
     if verbose {
         eprintln!(
@@ -179,12 +153,8 @@ fn cmd_apply(verbose: bool, force: bool) {
 
 /// Reset title
 fn cmd_reset() {
-    // Reset both window and tab
     let output = osc::reset_title(TitleTarget::Both);
     print!("{}", output);
-
-    // Clear cached state
-    let _ = State::clear();
 }
 
 /// Manage configuration
