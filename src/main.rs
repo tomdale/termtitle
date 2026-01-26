@@ -53,6 +53,35 @@ enum Commands {
     },
     /// Show what title would be set and why
     Inspect,
+    /// Directly set a terminal title
+    Set {
+        #[command(subcommand)]
+        target: SetTarget,
+    },
+}
+
+#[derive(Subcommand)]
+enum SetTarget {
+    /// Set window title (OSC 2)
+    Window {
+        /// The title to set
+        value: String,
+    },
+    /// Set tab/icon name (OSC 1)
+    Tab {
+        /// The title to set
+        value: String,
+    },
+    /// Set both window and tab title (OSC 0)
+    Both {
+        /// The title to set
+        value: String,
+    },
+    /// Set iTerm2 session name
+    Session {
+        /// The title to set
+        value: String,
+    },
 }
 
 fn main() {
@@ -64,6 +93,7 @@ fn main() {
         Commands::Reset => cmd_reset(),
         Commands::Config { edit, path } => cmd_config(edit, path),
         Commands::Inspect => cmd_inspect(),
+        Commands::Set { target } => cmd_set(target),
     }
 }
 
@@ -180,7 +210,10 @@ fn cmd_config(edit: bool, path: bool) {
         // Open in editor
         if let Some(config_path) = Config::config_path() {
             let editor = env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
-            let status = std::process::Command::new(&editor)
+            let mut parts = editor.split_whitespace();
+            let cmd = parts.next().unwrap_or("vim");
+            let status = std::process::Command::new(cmd)
+                .args(parts)
                 .arg(&config_path)
                 .status();
 
@@ -257,6 +290,19 @@ fn cmd_inspect() {
             .map(|t| format!("{:?}", t))
             .collect::<Vec<_>>()
     );
+}
+
+/// Directly set a terminal title
+fn cmd_set(target: SetTarget) {
+    let (title_target, value) = match target {
+        SetTarget::Window { value } => (TitleTarget::Window, value),
+        SetTarget::Tab { value } => (TitleTarget::Tab, value),
+        SetTarget::Both { value } => (TitleTarget::Both, value),
+        SetTarget::Session { value } => (TitleTarget::Session, value),
+    };
+
+    let output = osc::set_title(title_target, &value);
+    print!("{}", output);
 }
 
 /// Get the current working directory
