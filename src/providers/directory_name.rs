@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
-use super::{dir_name, ProviderResult, Scope, walk_dirs};
+use super::{dir_name, ProviderResult, Search, walk_dirs};
 use crate::template::vars_builder;
 
 /// Evaluate the directory_name rule
-pub fn evaluate(cwd: &Path, scope: Scope) -> Option<ProviderResult> {
-    let dirs = walk_dirs(cwd, scope);
+pub fn evaluate(cwd: &Path, search: Search) -> Option<ProviderResult> {
+    let dirs = walk_dirs(cwd, search);
 
     // For directory_name, we always match on the first directory checked
     // (usually current directory)
@@ -32,7 +32,7 @@ mod tests {
     #[test]
     fn test_directory_name() {
         let path = PathBuf::from("/home/user/projects/myapp");
-        let result = evaluate(&path, Scope::Current).unwrap();
+        let result = evaluate(&path, Search::Current).unwrap();
         assert_eq!(result.vars.get("dir").unwrap(), "myapp");
     }
 }

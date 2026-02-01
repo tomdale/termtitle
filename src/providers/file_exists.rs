@@ -3,17 +3,17 @@
 use std::fs;
 use std::path::Path;
 
-use super::{dir_name, ProviderResult, Scope, walk_dirs};
+use super::{dir_name, ProviderResult, Search, walk_dirs};
 use crate::template::vars_builder;
 
 /// Evaluate the file_exists rule
 pub fn evaluate(
     cwd: &Path,
-    scope: Scope,
+    search: Search,
     filename: &str,
     use_content: bool,
 ) -> Option<ProviderResult> {
-    let dirs = walk_dirs(cwd, scope);
+    let dirs = walk_dirs(cwd, search);
 
     for dir in dirs {
         let file_path = dir.join(filename);
@@ -52,7 +52,7 @@ mod tests {
         let file_path = tmp.path().join("Makefile");
         fs::File::create(&file_path).unwrap();
 
-        let result = evaluate(tmp.path(), Scope::Current, "Makefile", false).unwrap();
+        let result = evaluate(tmp.path(), Search::Current, "Makefile", false).unwrap();
         assert_eq!(result.vars.get("filename").unwrap(), "Makefile");
     }
 
@@ -63,14 +63,14 @@ mod tests {
         let mut file = fs::File::create(&file_path).unwrap();
         writeln!(file, "1.2.3").unwrap();
 
-        let result = evaluate(tmp.path(), Scope::Current, "VERSION", true).unwrap();
+        let result = evaluate(tmp.path(), Search::Current, "VERSION", true).unwrap();
         assert_eq!(result.vars.get("content").unwrap(), "1.2.3");
     }
 
     #[test]
     fn test_file_not_found() {
         let tmp = TempDir::new().unwrap();
-        let result = evaluate(tmp.path(), Scope::Current, "nonexistent", false);
+        let result = evaluate(tmp.path(), Search::Current, "nonexistent", false);
         assert!(result.is_none());
     }
 
@@ -83,7 +83,7 @@ mod tests {
         let subdir = tmp.path().join("src");
         fs::create_dir(&subdir).unwrap();
 
-        let result = evaluate(&subdir, Scope::Ancestors, "Makefile", false).unwrap();
+        let result = evaluate(&subdir, Search::Up, "Makefile", false).unwrap();
         assert_eq!(result.vars.get("filename").unwrap(), "Makefile");
     }
 }
