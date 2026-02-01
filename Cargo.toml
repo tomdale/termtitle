@@ -2,11 +2,14 @@
 name = "termtitle"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.70"
 description = "Intelligently sets terminal window/tab titles based on configurable rules"
 authors = ["Tom Dale <tom@tomdale.net>"]
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/tomdale/termtitle"
 homepage = "https://github.com/tomdale/termtitle"
+documentation = "https://docs.rs/termtitle"
 keywords = ["terminal", "cli", "iterm2", "osc", "title"]
 categories = ["command-line-utilities"]
 
