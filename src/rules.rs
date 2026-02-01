@@ -3,10 +3,11 @@
 use std::path::Path;
 use std::collections::{HashMap, HashSet};
 
-use crate::config::{Config, RuleConfig};
+use crate::config::{Config, RuleConfig, infer_type_from_filename};
 use crate::osc::TitleTarget;
 use crate::providers::{self, ProviderResult, Search};
-use crate::template::{extract_path_placeholders, interpolate};
+use crate::template::vars_builder;
+use crate::template_ast;
 
 /// Result of evaluating rules
 #[derive(Debug)]
@@ -89,23 +90,12 @@ impl EvalResult {
 fn default_template_for(rule_type: &str) -> &'static str {
     match rule_type {
         "json" | "toml" => "{value}",
-        "git_repo" => "{repo}:{branch}",
+        "git" => "{repo}:{branch}",
         "directory_name" => "{dir}",
         "shell_command" | "env_var" => "{value}",
         "file_exists" => "{dir}",
         "compound" => "{dir}", // Fallback, compound rules should always specify template
         _ => "{dir}",
-    }
-}
-
-/// Infer rule type from filename extension
-fn infer_type_from_filename(filename: &str) -> Option<&'static str> {
-    if filename.ends_with(".json") {
-        Some("json")
-    } else if filename.ends_with(".toml") {
-        Some("toml")
-    } else {
-        None
     }
 }
 
@@ -127,34 +117,6 @@ fn resolve_rule_type(rule: &RuleConfig) -> Option<String> {
     None
 }
 
-/// Check if a specific target is already satisfied
-fn is_target_satisfied(target: TitleTarget, satisfied: &HashSet<TitleTarget>) -> bool {
-    match target {
-        TitleTarget::Both => {
-            // "both" is satisfied if either "both" is already set,
-            // OR both window and tab are individually set
-            satisfied.contains(&TitleTarget::Both)
-                || (satisfied.contains(&TitleTarget::Window)
-                    && satisfied.contains(&TitleTarget::Tab))
-        }
-        TitleTarget::Window => {
-            satisfied.contains(&TitleTarget::Window)
-                || satisfied.contains(&TitleTarget::Both)
-        }
-        TitleTarget::Tab => {
-            satisfied.contains(&TitleTarget::Tab)
-                || satisfied.contains(&TitleTarget::Both)
-        }
-    }
-}
-
-/// Check if all possible targets have been satisfied
-fn all_targets_satisfied(satisfied: &HashSet<TitleTarget>) -> bool {
-    // All targets are satisfied when we have window and tab covered
-    satisfied.contains(&TitleTarget::Both)
-        || (satisfied.contains(&TitleTarget::Window)
-            && satisfied.contains(&TitleTarget::Tab))
-}
 
 /// Apply a target, handling the special "both" case
 fn apply_target(
@@ -213,7 +175,7 @@ pub fn evaluate(config: &Config, cwd: &Path) -> EvalResult {
             // Filter to only unsatisfied targets
             let unsatisfied: Vec<TitleTarget> = rule_targets
                 .into_iter()
-                .filter(|t| !is_target_satisfied(*t, &satisfied_targets))
+                .filter(|t| !crate::osc::is_target_satisfied(*t, &satisfied_targets))
                 .collect();
 
             if unsatisfied.is_empty() {
@@ -224,7 +186,10 @@ pub fn evaluate(config: &Config, cwd: &Path) -> EvalResult {
             let effective_type = resolve_rule_type(rule).unwrap_or_default();
             let default_template = default_template_for(&effective_type);
             let template = rule.template.as_deref().unwrap_or(default_template);
-            let title = interpolate(template, &result.vars);
+
+            // Use AST-based interpolation for all templates
+            let nodes = template_ast::parse_template(template);
+            let title = template_ast::interpolate_ast(&nodes, &result.vars);
 
             // Track first match
             let rule_name = rule.name.clone()
@@ -252,18 +217,18 @@ pub fn evaluate(config: &Config, cwd: &Path) -> EvalResult {
             }
 
             // Early exit optimization
-            if all_targets_satisfied(&satisfied_targets) {
+            if crate::osc::all_targets_satisfied(&satisfied_targets) {
                 break;
             }
         }
     }
 
     // Apply fallback for any unsatisfied targets
-    if !all_targets_satisfied(&satisfied_targets) {
+    if !crate::osc::all_targets_satisfied(&satisfied_targets) {
         let default_targets = config.parse_targets(None);
         let unsatisfied_defaults: Vec<TitleTarget> = default_targets
             .into_iter()
-            .filter(|t| !is_target_satisfied(*t, &satisfied_targets))
+            .filter(|t| !crate::osc::is_target_satisfied(*t, &satisfied_targets))
             .collect();
 
         if !unsatisfied_defaults.is_empty() {
@@ -272,8 +237,9 @@ pub fn evaluate(config: &Config, cwd: &Path) -> EvalResult {
                 .and_then(|n| n.to_str())
                 .unwrap_or("~")
                 .to_string();
-            let vars = crate::template::vars_builder().dir(&dir_name).build();
-            let fallback_title = interpolate(&config.fallback_title, &vars);
+            let vars = vars_builder().dir(&dir_name).build();
+            let nodes = template_ast::parse_template(&config.fallback_title);
+            let fallback_title = template_ast::interpolate_ast(&nodes, &vars);
 
             // Store vars if we haven't matched any rules yet
             if first_vars.is_none() {
@@ -320,7 +286,7 @@ fn evaluate_rule_with_components(
     }
 
     // Simple rules return None for matched_components
-    evaluate_rule(config, rule, cwd).map(|result| (result, None))
+    evaluate_rule(config, rule, cwd, None).map(|result| (result, None))
 }
 
 /// Evaluate a compound rule by merging multiple component results
@@ -338,13 +304,22 @@ fn evaluate_compound_rule(
 
     // Evaluate each component
     for (component_name, component_rule) in components {
-        if let Some(component_result) = evaluate_rule(config, component_rule, cwd) {
+        if let Some(component_result) = evaluate_rule(config, component_rule, cwd, Some(component_name)) {
             matched_components.push(component_name.clone());
 
-            // Namespace all variables
-            for (key, value) in component_result.vars {
-                let namespaced_key = format!("{}.{}", component_name, key);
-                merged_vars.insert(namespaced_key, value);
+            // Check if variables are already namespaced (from evaluate_with_paths)
+            let already_namespaced = component_result.vars.keys()
+                .any(|k| k.starts_with(&format!("{}.", component_name)));
+
+            if already_namespaced {
+                // Variables already have component namespace, use as-is
+                merged_vars.extend(component_result.vars);
+            } else {
+                // Namespace all variables
+                for (key, value) in component_result.vars {
+                    let namespaced_key = format!("{}.{}", component_name, key);
+                    merged_vars.insert(namespaced_key, value);
+                }
             }
 
             // Track deepest directory (most specific match)
@@ -372,26 +347,96 @@ fn evaluate_compound_rule(
     ))
 }
 
+/// Helper function to evaluate structured file rules (JSON/TOML)
+///
+/// Consolidates the duplicate logic for JSON and TOML handling
+fn evaluate_structured_file(
+    cwd: &Path,
+    search: Search,
+    rule: &RuleConfig,
+    component_name: Option<&str>,
+    format_type: &str,
+) -> Option<ProviderResult> {
+    let filename = rule.filename.as_deref()?;
+
+    // Check for paths field (file accessor mode for compound rules)
+    if let (Some(paths), Some(comp_name)) = (&rule.paths, component_name) {
+        // File accessor mode: extract multiple paths, ALL must exist with non-empty values
+        return providers::structured_file::evaluate_with_paths(
+            cwd,
+            search,
+            filename,
+            Some(format_type),
+            comp_name,
+            paths,
+        );
+    }
+
+    // Check for paths field without component name (non-compound flat paths mode)
+    if let Some(paths) = &rule.paths {
+        // Flat paths mode: extract multiple paths with template-aware semantics
+        return providers::structured_file::evaluate_with_flat_paths(
+            cwd,
+            search,
+            filename,
+            Some(format_type),
+            paths,
+            rule.template.as_deref(),
+        );
+    }
+
+    let template = rule.template.as_deref();
+    let has_path_placeholders = template.map(|t| {
+        let nodes = template_ast::parse_template(t);
+        !template_ast::extract_path_variables(&nodes).is_empty()
+    }).unwrap_or(false);
+
+    if has_path_placeholders {
+        // Template mode: extract paths from template placeholders
+        providers::structured_file::evaluate_with_template(
+            cwd,
+            search,
+            filename,
+            Some(format_type),
+            rule.path.as_deref(),
+            template,
+        )
+    } else {
+        // Legacy mode: single path extraction
+        let path = rule.path.as_deref().unwrap_or("name");
+        providers::structured_file::evaluate(cwd, search, filename, Some(format_type), path)
+    }
+}
+
 /// Evaluate a single rule
-fn evaluate_rule(config: &Config, rule: &RuleConfig, cwd: &Path) -> Option<ProviderResult> {
+///
+/// # Arguments
+/// * `config` - Global configuration
+/// * `rule` - Rule configuration to evaluate
+/// * `cwd` - Current working directory
+/// * `component_name` - Optional component name for namespacing (used in compound rules with paths field)
+fn evaluate_rule(config: &Config, rule: &RuleConfig, cwd: &Path, component_name: Option<&str>) -> Option<ProviderResult> {
     let search = rule
         .search
         .as_deref()
-        .map(Search::from_str)
+        .map(Search::parse)
         .unwrap_or(Search::Up);
 
     // Resolve the effective rule type, inferring from filename if needed
     let effective_type = resolve_rule_type(rule)?;
 
     match effective_type.as_str() {
-        "git_repo" => {
-            let include_branch = rule.include_branch.unwrap_or(true);
-            providers::git::evaluate(cwd, include_branch)
+        "git" => {
+            providers::git::evaluate(cwd, rule.template.as_deref())
         }
 
         "file_exists" => {
             let filename = rule.filename.as_deref()?;
-            let use_content = rule.use_content.unwrap_or(false);
+            // Auto-detect if content is needed based on template usage
+            let template = rule.template.as_deref().unwrap_or(default_template_for("file_exists"));
+            let nodes = template_ast::parse_template(template);
+            let all_vars = template_ast::extract_all_variables(&nodes);
+            let use_content = all_vars.iter().any(|v| v == "content");
             providers::file_exists::evaluate(cwd, search, filename, use_content)
         }
 
@@ -408,53 +453,9 @@ fn evaluate_rule(config: &Config, rule: &RuleConfig, cwd: &Path) -> Option<Provi
             providers::env_var::evaluate(cwd, var_name)
         }
 
-        "json" => {
-            let filename = rule.filename.as_deref()?;
-            let template = rule.template.as_deref();
-            let has_path_placeholders = template
-                .map(|t| !extract_path_placeholders(t).is_empty())
-                .unwrap_or(false);
+        "json" => evaluate_structured_file(cwd, search, rule, component_name, "json"),
 
-            if has_path_placeholders {
-                // Template mode: extract paths from template placeholders
-                providers::structured_file::evaluate_with_template(
-                    cwd,
-                    search,
-                    filename,
-                    Some("json"),
-                    rule.path.as_deref(),
-                    template,
-                )
-            } else {
-                // Legacy mode: single path extraction
-                let path = rule.path.as_deref().unwrap_or("name");
-                providers::structured_file::evaluate(cwd, search, filename, Some("json"), path)
-            }
-        }
-
-        "toml" => {
-            let filename = rule.filename.as_deref()?;
-            let template = rule.template.as_deref();
-            let has_path_placeholders = template
-                .map(|t| !extract_path_placeholders(t).is_empty())
-                .unwrap_or(false);
-
-            if has_path_placeholders {
-                // Template mode: extract paths from template placeholders
-                providers::structured_file::evaluate_with_template(
-                    cwd,
-                    search,
-                    filename,
-                    Some("toml"),
-                    rule.path.as_deref(),
-                    template,
-                )
-            } else {
-                // Legacy mode: single path extraction
-                let path = rule.path.as_deref().unwrap_or("name");
-                providers::structured_file::evaluate(cwd, search, filename, Some("toml"), path)
-            }
-        }
+        "toml" => evaluate_structured_file(cwd, search, rule, component_name, "toml"),
 
         _ => None,
     }
@@ -480,7 +481,10 @@ pub fn inspect(config: &Config, cwd: &Path) -> Vec<InspectResult> {
         let (matched, title, matched_dir) = if let Some((ref result, _)) = provider_result_with_components {
             let default_template = default_template_for(&effective_type);
             let template = rule.template.as_deref().unwrap_or(default_template);
-            let title = interpolate(template, &result.vars);
+
+            // Use AST-based interpolation for all templates
+            let nodes = template_ast::parse_template(template);
+            let title = template_ast::interpolate_ast(&nodes, &result.vars);
             (true, Some(title), Some(result.matched_dir.clone()))
         } else {
             (false, None, None)
@@ -506,7 +510,7 @@ fn inspect_compound_rule(config: &Config, rule: &RuleConfig, cwd: &Path) -> Vec<
 
     if let Some(components) = &rule.components {
         for (component_name, component_rule) in components {
-            if let Some(result) = evaluate_rule(config, component_rule, cwd) {
+            if let Some(result) = evaluate_rule(config, component_rule, cwd, Some(component_name)) {
                 details.push(ComponentInspect {
                     name: component_name.clone(),
                     matched: true,
@@ -664,14 +668,12 @@ mod tests {
                     targets: Some(vec!["window".to_string(), "tab".to_string()]),
                     template: None,
                     name: None,
-                    field: None,
-                    include_branch: None,
                     filename: None,
-                    use_content: None,
-                    command: None,
+                        command: None,
                     timeout_ms: None,
                     env_name: None,
                     path: None,
+                    paths: None,
                     components: None,
                     require_all: None,
                 }
@@ -699,14 +701,12 @@ mod tests {
                     targets: Some(vec!["window".to_string()]),
                     template: Some("FIRST".to_string()),
                     name: None,
-                    field: None,
-                    include_branch: None,
                     filename: None,
-                    use_content: None,
-                    command: None,
+                        command: None,
                     timeout_ms: None,
                     env_name: None,
                     path: None,
+                    paths: None,
                     components: None,
                     require_all: None,
                 },
@@ -716,14 +716,12 @@ mod tests {
                     targets: Some(vec!["window".to_string(), "tab".to_string()]),
                     template: Some("SECOND".to_string()),
                     name: None,
-                    field: None,
-                    include_branch: None,
                     filename: None,
-                    use_content: None,
-                    command: None,
+                        command: None,
                     timeout_ms: None,
                     env_name: None,
                     path: None,
+                    paths: None,
                     components: None,
                     require_all: None,
                 }
@@ -737,5 +735,1333 @@ mod tests {
         // Tab should be "SECOND" (from second rule, window was already satisfied)
         assert_eq!(result.target_titles.get(&TitleTarget::Window).unwrap(), "FIRST");
         assert_eq!(result.target_titles.get(&TitleTarget::Tab).unwrap(), "SECOND");
+    }
+
+    #[test]
+    fn test_compound_rule_with_paths_field() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json with name and version
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-app", "version": "1.2.3"}}"#).unwrap();
+
+        // Create compound rule with paths field
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None, // Inferred from filename
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("test-compound".to_string()),
+                template: Some("{pkg.name} v{pkg.version}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Check that the compound rule matched
+        assert_eq!(result.first_matched_rule, "test-compound");
+        assert!(result.is_compound());
+        assert_eq!(result.get_matched_components(), vec!["pkg"]);
+
+        // Check that variables are properly namespaced
+        assert_eq!(result.get_var("pkg.name").unwrap(), "my-app");
+        assert_eq!(result.get_var("pkg.version").unwrap(), "1.2.3");
+
+        // Check that the title was generated correctly
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-app v1.2.3");
+    }
+
+    #[test]
+    fn test_compound_rule_with_paths_missing_field_fails() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json with only name (missing version)
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-app"}}"#).unwrap();
+
+        // Create compound rule with paths field requiring both name and version
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("test-compound".to_string()),
+                template: Some("{pkg.name} v{pkg.version}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Should fall back to directory name since component failed
+        assert_eq!(result.first_matched_rule, "fallback");
+        assert!(!result.is_compound());
+    }
+
+    #[test]
+    fn test_compound_rule_with_paths_require_all_true() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json with name and version
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-app", "version": "1.0.0", "author": "John Doe"}}"#).unwrap();
+
+        // Create compound rule with two components, require_all = true
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string(), "author".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("full-package-info".to_string()),
+                template: Some("{pkg.name} v{pkg.version} by {pkg.author}".to_string()),
+                components: Some(components),
+                require_all: Some(true),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Check that the compound rule matched with all fields
+        assert_eq!(result.first_matched_rule, "full-package-info");
+        assert!(result.is_compound());
+
+        // Check all three fields are present
+        assert_eq!(result.get_var("pkg.name").unwrap(), "my-app");
+        assert_eq!(result.get_var("pkg.version").unwrap(), "1.0.0");
+        assert_eq!(result.get_var("pkg.author").unwrap(), "John Doe");
+
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-app v1.0.0 by John Doe");
+    }
+
+    #[test]
+    fn test_compound_rule_with_advanced_template() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json with name and version
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-app", "version": "1.2.3"}}"#).unwrap();
+
+        // Create compound rule with advanced template syntax (conditional segment)
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("test-advanced".to_string()),
+                // Using advanced template with conditional segment
+                template: Some("{pkg.name}{ • v{pkg.version}}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Check that the compound rule matched
+        assert_eq!(result.first_matched_rule, "test-advanced");
+        assert!(result.is_compound());
+
+        // Check that the title was generated with conditional segment
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-app • v1.2.3");
+    }
+
+    #[test]
+    fn test_compound_rule_with_advanced_template_partial_match() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json with only name (missing version)
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-app"}}"#).unwrap();
+
+        // Create compound rule with advanced template and require_all = false
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                // Using paths but allowing partial match at component level
+                paths: Some(vec!["name".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("test-partial".to_string()),
+                // Conditional segment should hide when version is missing
+                template: Some("{pkg.name}{ • v{pkg.version}}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Check that the compound rule matched
+        assert_eq!(result.first_matched_rule, "test-partial");
+
+        // Check that the conditional segment was hidden (version missing)
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-app");
+    }
+
+    #[test]
+    fn test_compound_rule_with_fallback_values() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "api"}}"#).unwrap();
+
+        // Create compound rule with fallback values (env var not set)
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+        components.insert(
+            "env".to_string(),
+            RuleConfig {
+                rule_type: Some("env_var".to_string()),
+                env_name: Some("NONEXISTENT_ENV".to_string()),
+                search: None,
+                filename: None,
+                paths: None,
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("deployment-context".to_string()),
+                // Fallback value for env (production) should be used
+                template: Some("{pkg.name}{ • {env:production}}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Check that the compound rule matched
+        assert_eq!(result.first_matched_rule, "deployment-context");
+
+        // Check that fallback value was used for missing env var
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "api • production");
+    }
+
+    #[test]
+    fn test_compound_rule_with_format_modifiers() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-very-long-package-name"}}"#).unwrap();
+
+        // Create compound rule with format modifiers
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("with-modifiers".to_string()),
+                // Truncate modifier should limit to 15 chars
+                template: Some("{pkg.name|truncate:15}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Check that the compound rule matched
+        assert_eq!(result.first_matched_rule, "with-modifiers");
+
+        // Check that truncate modifier was applied (uses Unicode ellipsis character)
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-very-long-p…");
+    }
+
+    #[test]
+    fn test_compound_rule_with_icon_modifier() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json and a status file
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "api-server"}}"#).unwrap();
+
+        let status_file = tmp.path().join("status.txt");
+        let mut f = std::fs::File::create(&status_file).unwrap();
+        writeln!(f, "healthy").unwrap();
+
+        // Create compound rule with icon modifier
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+        components.insert(
+            "health".to_string(),
+            RuleConfig {
+                rule_type: Some("shell_command".to_string()),
+                command: Some("cat status.txt".to_string()),
+                timeout_ms: Some(1000),
+                search: None,
+                filename: None,
+                paths: None,
+                template: None,
+                targets: None,
+                name: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("service-health".to_string()),
+                // Icon modifier should map "healthy" to checkmark
+                // Note: shell_command creates a "value" variable, so use health.value
+                template: Some("{pkg.name}{ • {health.value|icon:healthy=✓,degraded=⚠,down=✗}}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Check that the compound rule matched
+        assert_eq!(result.first_matched_rule, "service-health");
+
+        // Check that icon modifier was applied
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "api-server • ✓");
+    }
+
+    #[test]
+    fn test_compound_rule_with_multiple_conditional_segments() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create only a package.json (no git repo)
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "termtitle"}}"#).unwrap();
+
+        // Create compound rule with multiple conditional segments
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+        components.insert(
+            "git".to_string(),
+            RuleConfig {
+                rule_type: Some("git".to_string()),
+                search: Some("up".to_string()),
+                filename: None,
+                paths: None,
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("full-context".to_string()),
+                // Two conditional segments: git branch and language tag
+                template: Some("{pkg.name}{ ({git.branch})}{ • Rust}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Check that the compound rule matched
+        assert_eq!(result.first_matched_rule, "full-context");
+
+        // Only pkg matched, so git branch segment should be hidden, but "Rust" has no variable dependency
+        let title = result.unified_title().unwrap();
+        // Note: The third segment " • Rust" is a literal with no variable, so it stays
+        assert_eq!(title, "termtitle • Rust");
+    }
+
+    #[test]
+    fn test_compound_rule_fallback_pattern() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json without author field
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "myapp", "version": "1.2.3"}}"#).unwrap();
+
+        // Create two compound rules: first requires author, second doesn't
+        let mut components1 = HashMap::new();
+        components1.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string(), "author".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let mut components2 = HashMap::new();
+        components2.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![
+                RuleConfig {
+                    rule_type: Some("compound".to_string()),
+                    name: Some("package-with-author".to_string()),
+                    template: Some("{pkg.name} v{pkg.version} by {pkg.author}".to_string()),
+                    components: Some(components1),
+                    require_all: Some(true),
+                    search: None,
+                    targets: None,
+                    filename: None,
+                        command: None,
+                    timeout_ms: None,
+                    env_name: None,
+                    path: None,
+                    paths: None,
+                },
+                RuleConfig {
+                    rule_type: Some("compound".to_string()),
+                    name: Some("package-basic".to_string()),
+                    template: Some("{pkg.name} v{pkg.version}".to_string()),
+                    components: Some(components2),
+                    require_all: Some(true),
+                    search: None,
+                    targets: None,
+                    filename: None,
+                        command: None,
+                    timeout_ms: None,
+                    env_name: None,
+                    path: None,
+                    paths: None,
+                },
+            ],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // First rule should fail (missing author), second should match
+        assert_eq!(result.first_matched_rule, "package-basic");
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "myapp v1.2.3");
+    }
+
+    #[test]
+    fn test_compound_rule_fallback_pattern_with_author() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json WITH author field
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "myapp", "version": "1.2.3", "author": "Tom"}}"#).unwrap();
+
+        // Create two compound rules: first requires author, second doesn't
+        let mut components1 = HashMap::new();
+        components1.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string(), "author".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let mut components2 = HashMap::new();
+        components2.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![
+                RuleConfig {
+                    rule_type: Some("compound".to_string()),
+                    name: Some("package-with-author".to_string()),
+                    template: Some("{pkg.name} v{pkg.version} by {pkg.author}".to_string()),
+                    components: Some(components1),
+                    require_all: Some(true),
+                    search: None,
+                    targets: None,
+                    filename: None,
+                        command: None,
+                    timeout_ms: None,
+                    env_name: None,
+                    path: None,
+                    paths: None,
+                },
+                RuleConfig {
+                    rule_type: Some("compound".to_string()),
+                    name: Some("package-basic".to_string()),
+                    template: Some("{pkg.name} v{pkg.version}".to_string()),
+                    components: Some(components2),
+                    require_all: Some(true),
+                    search: None,
+                    targets: None,
+                    filename: None,
+                        command: None,
+                    timeout_ms: None,
+                    env_name: None,
+                    path: None,
+                    paths: None,
+                },
+            ],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // First rule should match (has author)
+        assert_eq!(result.first_matched_rule, "package-with-author");
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "myapp v1.2.3 by Tom");
+    }
+
+    #[test]
+    fn test_compound_rule_mixed_matching_all_components() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create package.json with multiple fields
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "myapp", "version": "1.0.0"}}"#).unwrap();
+
+        // Set env var
+        std::env::set_var("TERMTITLE_TEST_NODE_ENV", "development");
+
+        // Create compound rule with three components (pkg name, pkg version, env), require_all = false
+        let mut components = HashMap::new();
+        components.insert(
+            "name".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+        components.insert(
+            "ver".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["version".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+        components.insert(
+            "env".to_string(),
+            RuleConfig {
+                rule_type: Some("env_var".to_string()),
+                env_name: Some("TERMTITLE_TEST_NODE_ENV".to_string()),
+                search: None,
+                filename: None,
+                paths: None,
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("project-context".to_string()),
+                template: Some("{name.name}{ v{ver.version}}{ • {env.value}}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // All three components should match
+        assert_eq!(result.first_matched_rule, "project-context");
+        assert!(result.is_compound());
+        let matched_components = result.get_matched_components();
+        assert_eq!(matched_components.len(), 3);
+        assert!(matched_components.contains(&"name".to_string()));
+        assert!(matched_components.contains(&"ver".to_string()));
+        assert!(matched_components.contains(&"env".to_string()));
+
+        // Check title includes all three parts
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "myapp v1.0.0 • development");
+
+        // Clean up env var
+        std::env::remove_var("TERMTITLE_TEST_NODE_ENV");
+    }
+
+    #[test]
+    fn test_compound_rule_mixed_matching_partial() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create ONLY package.json (no git, no env var)
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "myapp"}}"#).unwrap();
+
+        // Create compound rule with three components, require_all = false
+        let mut components = HashMap::new();
+        components.insert(
+            "pkg".to_string(),
+            RuleConfig {
+                rule_type: None,
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string()]),
+                search: Some("current".to_string()),
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+        components.insert(
+            "git".to_string(),
+            RuleConfig {
+                rule_type: Some("git".to_string()),
+                search: Some("current".to_string()),
+                filename: None,
+                paths: None,
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+        components.insert(
+            "env".to_string(),
+            RuleConfig {
+                rule_type: Some("env_var".to_string()),
+                env_name: Some("NODE_ENV".to_string()),
+                search: None,
+                filename: None,
+                paths: None,
+                template: None,
+                targets: None,
+                name: None,
+                command: None,
+                timeout_ms: None,
+                path: None,
+                components: None,
+                require_all: None,
+            },
+        );
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: Some("compound".to_string()),
+                name: Some("project-context".to_string()),
+                template: Some("{pkg.name}{ [{git.branch}]}{ • {env}}".to_string()),
+                components: Some(components),
+                require_all: Some(false),
+                search: None,
+                targets: None,
+                filename: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                paths: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Only pkg component should match
+        assert_eq!(result.first_matched_rule, "project-context");
+        assert!(result.is_compound());
+        let matched_components = result.get_matched_components();
+        assert_eq!(matched_components.len(), 1);
+        assert_eq!(matched_components[0], "pkg");
+
+        // Check title - conditional segments should be hidden
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "myapp");
+    }
+
+    // ============================================================================
+    // Tests for non-compound rules with paths (flat paths mode)
+    // ============================================================================
+
+    #[test]
+    fn test_non_compound_rule_with_paths_all_present() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json with all fields
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-app", "version": "1.2.3", "author": "John"}}"#).unwrap();
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: None, // Inferred from filename
+                name: Some("pkg-with-author".to_string()),
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string(), "author".to_string()]),
+                template: Some("{name} v{version} by {author}".to_string()),
+                search: Some("current".to_string()),
+                targets: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Should match the rule
+        assert_eq!(result.first_matched_rule, "pkg-with-author");
+        assert!(!result.is_compound()); // Not a compound rule
+
+        // Variables should be flat (not namespaced)
+        assert_eq!(result.get_var("name").unwrap(), "my-app");
+        assert_eq!(result.get_var("version").unwrap(), "1.2.3");
+        assert_eq!(result.get_var("author").unwrap(), "John");
+
+        // Title should be generated correctly
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-app v1.2.3 by John");
+    }
+
+    #[test]
+    fn test_non_compound_rule_with_paths_optional_missing() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json WITHOUT author
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-app", "version": "1.2.3"}}"#).unwrap();
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: None,
+                name: Some("pkg-optional-author".to_string()),
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string(), "author".to_string()]),
+                // author is inside conditional segment, so it's optional
+                template: Some("{name} v{version}{ by {author}}".to_string()),
+                search: Some("current".to_string()),
+                targets: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Should match because name and version exist (author is optional)
+        assert_eq!(result.first_matched_rule, "pkg-optional-author");
+
+        // Title should have conditional segment hidden
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-app v1.2.3");
+    }
+
+    #[test]
+    fn test_non_compound_rule_with_paths_required_missing_fails() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json WITHOUT name (required)
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"version": "1.2.3"}}"#).unwrap();
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: None,
+                name: Some("pkg-rule".to_string()),
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string()]),
+                // name is required (outside conditional)
+                template: Some("{name}{ v{version}}".to_string()),
+                search: Some("current".to_string()),
+                targets: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // Should fallback because name is required but missing
+        assert_eq!(result.first_matched_rule, "fallback");
+    }
+
+    #[test]
+    fn test_non_compound_rule_with_paths_fallback_chain() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json with name and version but NOT author
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-app", "version": "1.0.0"}}"#).unwrap();
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![
+                // First rule: requires author (no conditional segment)
+                RuleConfig {
+                    rule_type: None,
+                    name: Some("with-author".to_string()),
+                    filename: Some("package.json".to_string()),
+                    paths: Some(vec!["name".to_string(), "version".to_string(), "author".to_string()]),
+                    template: Some("{name} v{version} by {author}".to_string()),
+                    search: Some("current".to_string()),
+                    targets: None,
+                        command: None,
+                    timeout_ms: None,
+                    env_name: None,
+                    path: None,
+                    components: None,
+                    require_all: None,
+                },
+                // Second rule: just name and version
+                RuleConfig {
+                    rule_type: None,
+                    name: Some("basic".to_string()),
+                    filename: Some("package.json".to_string()),
+                    paths: Some(vec!["name".to_string(), "version".to_string()]),
+                    template: Some("{name} v{version}".to_string()),
+                    search: Some("current".to_string()),
+                    targets: None,
+                        command: None,
+                    timeout_ms: None,
+                    env_name: None,
+                    path: None,
+                    components: None,
+                    require_all: None,
+                },
+            ],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        // First rule should fail (author missing), second should match
+        assert_eq!(result.first_matched_rule, "basic");
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-app v1.0.0");
+    }
+
+    #[test]
+    fn test_non_compound_rule_with_paths_toml() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a Cargo.toml
+        let cargo_file = tmp.path().join("Cargo.toml");
+        let mut f = std::fs::File::create(&cargo_file).unwrap();
+        writeln!(f, "[package]\nname = \"my-crate\"\nversion = \"0.1.0\"").unwrap();
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: None, // Inferred from .toml extension
+                name: Some("cargo-rule".to_string()),
+                filename: Some("Cargo.toml".to_string()),
+                paths: Some(vec!["package.name".to_string(), "package.version".to_string()]),
+                template: Some("{package.name} v{package.version}".to_string()),
+                search: Some("current".to_string()),
+                targets: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        assert_eq!(result.first_matched_rule, "cargo-rule");
+        assert_eq!(result.get_var("package.name").unwrap(), "my-crate");
+        assert_eq!(result.get_var("package.version").unwrap(), "0.1.0");
+
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-crate v0.1.0");
+    }
+
+    #[test]
+    fn test_non_compound_rule_paths_with_advanced_template() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+
+        // Create a package.json with name and version
+        let pkg_file = tmp.path().join("package.json");
+        let mut f = std::fs::File::create(&pkg_file).unwrap();
+        writeln!(f, r#"{{"name": "my-app", "version": "2.0.0"}}"#).unwrap();
+
+        let config = Config {
+            shell_timeout_ms: 500,
+            fallback_title: "{dir}".to_string(),
+            default_targets: vec!["both".to_string()],
+            rules: vec![RuleConfig {
+                rule_type: None,
+                name: Some("advanced-template".to_string()),
+                filename: Some("package.json".to_string()),
+                paths: Some(vec!["name".to_string(), "version".to_string()]),
+                // Uses advanced template with conditional segment
+                template: Some("{name}{ • v{version}}".to_string()),
+                search: Some("current".to_string()),
+                targets: None,
+                command: None,
+                timeout_ms: None,
+                env_name: None,
+                path: None,
+                components: None,
+                require_all: None,
+            }],
+        };
+
+        let result = evaluate(&config, tmp.path());
+
+        assert_eq!(result.first_matched_rule, "advanced-template");
+        let title = result.unified_title().unwrap();
+        assert_eq!(title, "my-app • v2.0.0");
     }
 }
