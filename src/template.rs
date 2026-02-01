@@ -2,52 +2,6 @@
 
 use std::collections::HashMap;
 
-/// Interpolate template variables in a string.
-/// Variables are in the format `{name}`.
-pub fn interpolate(template: &str, vars: &HashMap<String, String>) -> String {
-    let mut result = template.to_string();
-
-    for (key, value) in vars {
-        let placeholder = format!("{{{}}}", key);
-        result = result.replace(&placeholder, value);
-    }
-
-    result
-}
-
-/// Extract all placeholder names from a template string.
-/// "{name} - {package.version}" -> ["name", "package.version"]
-pub fn extract_placeholders(template: &str) -> Vec<String> {
-    let mut placeholders = Vec::new();
-    let mut chars = template.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '{' {
-            let mut name = String::new();
-            for c in chars.by_ref() {
-                if c == '}' {
-                    if !name.is_empty() {
-                        placeholders.push(name);
-                    }
-                    break;
-                }
-                name.push(c);
-            }
-        }
-    }
-
-    placeholders
-}
-
-/// Extract placeholders that contain dots (path expressions).
-/// "{name} - {package.version}" -> ["package.version"]
-pub fn extract_path_placeholders(template: &str) -> Vec<String> {
-    extract_placeholders(template)
-        .into_iter()
-        .filter(|p| p.contains('.'))
-        .collect()
-}
-
 /// Create a variables map from common fields
 pub fn vars_builder() -> VarsBuilder {
     VarsBuilder::new()
@@ -99,8 +53,39 @@ impl VarsBuilder {
         self
     }
 
+    pub fn r#match(mut self, match_value: &str) -> Self {
+        self.vars.insert("match".to_string(), match_value.to_string());
+        self
+    }
+
     pub fn hostname(mut self, hostname: &str) -> Self {
         self.vars.insert("hostname".to_string(), hostname.to_string());
+        self
+    }
+
+    pub fn commit(mut self, commit: &str) -> Self {
+        self.vars.insert("commit".to_string(), commit.to_string());
+        self
+    }
+
+    pub fn status(mut self, status: &str) -> Self {
+        self.vars.insert("status".to_string(), status.to_string());
+        self
+    }
+
+    pub fn remote(mut self, remote: &str) -> Self {
+        self.vars.insert("remote".to_string(), remote.to_string());
+        self
+    }
+
+    pub fn upstream(mut self, upstream: &str) -> Self {
+        self.vars.insert("upstream".to_string(), upstream.to_string());
+        self
+    }
+
+    /// Add an arbitrary key-value pair
+    pub fn var(mut self, key: &str, value: &str) -> Self {
+        self.vars.insert(key.to_string(), value.to_string());
         self
     }
 
@@ -112,84 +97,5 @@ impl VarsBuilder {
 impl Default for VarsBuilder {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_simple_interpolation() {
-        let vars = vars_builder().name("myproject").build();
-        assert_eq!(interpolate("{name}", &vars), "myproject");
-    }
-
-    #[test]
-    fn test_extract_placeholders_simple() {
-        assert_eq!(extract_placeholders("{name}"), vec!["name"]);
-    }
-
-    #[test]
-    fn test_extract_placeholders_multiple() {
-        let placeholders = extract_placeholders("{name} - {version}");
-        assert_eq!(placeholders, vec!["name", "version"]);
-    }
-
-    #[test]
-    fn test_extract_placeholders_with_dots() {
-        let placeholders = extract_placeholders("{package.name} v{package.version}");
-        assert_eq!(placeholders, vec!["package.name", "package.version"]);
-    }
-
-    #[test]
-    fn test_extract_placeholders_mixed() {
-        let placeholders = extract_placeholders("{dir} - {package.name}");
-        assert_eq!(placeholders, vec!["dir", "package.name"]);
-    }
-
-    #[test]
-    fn test_extract_placeholders_empty() {
-        assert!(extract_placeholders("no placeholders here").is_empty());
-    }
-
-    #[test]
-    fn test_extract_placeholders_empty_braces() {
-        // Empty braces {} should not produce a placeholder
-        assert!(extract_placeholders("{}").is_empty());
-    }
-
-    #[test]
-    fn test_extract_path_placeholders() {
-        let paths = extract_path_placeholders("{dir} - {package.name} v{package.version}");
-        assert_eq!(paths, vec!["package.name", "package.version"]);
-    }
-
-    #[test]
-    fn test_extract_path_placeholders_none() {
-        let paths = extract_path_placeholders("{dir} - {name}");
-        assert!(paths.is_empty());
-    }
-
-    #[test]
-    fn test_multiple_variables() {
-        let vars = vars_builder()
-            .repo("myrepo")
-            .branch("main")
-            .build();
-        assert_eq!(interpolate("{repo}:{branch}", &vars), "myrepo:main");
-    }
-
-    #[test]
-    fn test_missing_variable() {
-        let vars = vars_builder().name("test").build();
-        // Missing variables are left as-is
-        assert_eq!(interpolate("{name} - {missing}", &vars), "test - {missing}");
-    }
-
-    #[test]
-    fn test_no_variables() {
-        let vars = HashMap::new();
-        assert_eq!(interpolate("static title", &vars), "static title");
     }
 }
