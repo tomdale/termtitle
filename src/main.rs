@@ -1,17 +1,12 @@
 //! termtitle - Intelligently sets terminal window/tab titles based on configurable rules.
 
-mod config;
-mod osc;
-mod providers;
-mod rules;
-mod template;
-
 use clap::{Parser, Subcommand};
 use std::env;
 use std::path::PathBuf;
 
-use config::Config;
-use osc::TitleTarget;
+use termtitle::config::Config;
+use termtitle::osc::{self, TitleTarget};
+use termtitle::rules;
 
 #[derive(Parser)]
 #[command(name = "termtitle")]
@@ -128,9 +123,20 @@ _termtitle_hook"#
     }
 }
 
+/// Load config, exiting with error message on failure
+fn load_config_or_exit() -> Config {
+    match Config::load() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Apply title based on rules
 fn cmd_apply(verbose: bool) {
-    let config = Config::load();
+    let config = load_config_or_exit();
     let cwd = get_cwd();
 
     let result = rules::evaluate(&config, &cwd);
@@ -224,7 +230,7 @@ fn cmd_config(edit: bool, path: bool) {
 
 /// Inspect rules and show debug output
 fn cmd_inspect() {
-    let config = Config::load();
+    let config = load_config_or_exit();
     let cwd = get_cwd();
 
     println!("Current directory: {}", cwd.display());
@@ -330,7 +336,7 @@ fn cmd_inspect() {
         if matched {
             // Filter to unsatisfied targets
             let unsatisfied: Vec<_> = rule_targets.iter()
-                .filter(|t| !is_target_satisfied(**t, &satisfied_targets))
+                .filter(|t| !osc::is_target_satisfied(**t, &satisfied_targets))
                 .collect();
 
             if unsatisfied.is_empty() {
@@ -341,10 +347,10 @@ fn cmd_inspect() {
                 // Mark targets as satisfied
                 for target in &rule_targets {
                     match target {
-                        crate::osc::TitleTarget::Both => {
-                            satisfied_targets.insert(crate::osc::TitleTarget::Both);
-                            satisfied_targets.insert(crate::osc::TitleTarget::Window);
-                            satisfied_targets.insert(crate::osc::TitleTarget::Tab);
+                        termtitle::osc::TitleTarget::Both => {
+                            satisfied_targets.insert(termtitle::osc::TitleTarget::Both);
+                            satisfied_targets.insert(termtitle::osc::TitleTarget::Window);
+                            satisfied_targets.insert(termtitle::osc::TitleTarget::Tab);
                         }
                         _ => {
                             satisfied_targets.insert(*target);
@@ -353,7 +359,7 @@ fn cmd_inspect() {
                 }
 
                 // Check if all targets are now satisfied
-                if all_targets_satisfied(&satisfied_targets) {
+                if osc::all_targets_satisfied(&satisfied_targets) {
                     println!("  -> All targets satisfied, evaluation stops");
                     break;
                 }
@@ -362,29 +368,6 @@ fn cmd_inspect() {
     }
 }
 
-// Helper functions for target satisfaction checking
-fn is_target_satisfied(target: crate::osc::TitleTarget, satisfied: &std::collections::HashSet<crate::osc::TitleTarget>) -> bool {
-    use crate::osc::TitleTarget;
-    match target {
-        TitleTarget::Both => {
-            satisfied.contains(&TitleTarget::Both)
-                || (satisfied.contains(&TitleTarget::Window) && satisfied.contains(&TitleTarget::Tab))
-        }
-        TitleTarget::Window => {
-            satisfied.contains(&TitleTarget::Window) || satisfied.contains(&TitleTarget::Both)
-        }
-        TitleTarget::Tab => {
-            satisfied.contains(&TitleTarget::Tab) || satisfied.contains(&TitleTarget::Both)
-        }
-    }
-}
-
-fn all_targets_satisfied(satisfied: &std::collections::HashSet<crate::osc::TitleTarget>) -> bool {
-    use crate::osc::TitleTarget;
-    // All targets are satisfied when we have window and tab covered
-    satisfied.contains(&TitleTarget::Both)
-        || (satisfied.contains(&TitleTarget::Window) && satisfied.contains(&TitleTarget::Tab))
-}
 
 /// Directly set a terminal title
 fn cmd_set(target: SetTarget) {
