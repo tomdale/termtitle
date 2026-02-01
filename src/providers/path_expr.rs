@@ -177,7 +177,7 @@ mod tests {
         let result = extract_json_multi(&json, &["name", "missing"]);
         assert_eq!(result.len(), 1);
         assert_eq!(result.get("name"), Some(&"test".to_string()));
-        assert!(result.get("missing").is_none());
+        assert!(!result.contains_key("missing"));
     }
 
     #[test]

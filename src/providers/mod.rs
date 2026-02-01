@@ -27,12 +27,15 @@ pub enum Search {
     Current,
     /// Walk up the directory tree
     Up,
+    /// Skip current directory, only search parent directories
+    Parent,
 }
 
 impl Search {
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "current" => Search::Current,
+            "parent" => Search::Parent,
             _ => Search::Up,
         }
     }
@@ -45,6 +48,15 @@ pub fn walk_dirs(start: &Path, search: Search) -> Vec<std::path::PathBuf> {
         Search::Up => {
             let mut dirs = Vec::new();
             let mut current = Some(start.to_path_buf());
+            while let Some(dir) = current {
+                dirs.push(dir.clone());
+                current = dir.parent().map(|p| p.to_path_buf());
+            }
+            dirs
+        }
+        Search::Parent => {
+            let mut dirs = Vec::new();
+            let mut current = start.parent().map(|p| p.to_path_buf());
             while let Some(dir) = current {
                 dirs.push(dir.clone());
                 current = dir.parent().map(|p| p.to_path_buf());
