@@ -13,7 +13,7 @@ pub enum TitleTarget {
 
 impl TitleTarget {
     /// Parse from string representation
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "window" => Some(TitleTarget::Window),
             "tab" => Some(TitleTarget::Tab),
@@ -35,6 +35,35 @@ pub fn set_title(target: TitleTarget, title: &str) -> String {
 /// Reset title to empty (let terminal use default)
 pub fn reset_title(target: TitleTarget) -> String {
     set_title(target, "")
+}
+
+/// Check if a specific target is already satisfied
+pub fn is_target_satisfied(target: TitleTarget, satisfied: &std::collections::HashSet<TitleTarget>) -> bool {
+    match target {
+        TitleTarget::Both => {
+            // "both" is satisfied if either "both" is already set,
+            // OR both window and tab are individually set
+            satisfied.contains(&TitleTarget::Both)
+                || (satisfied.contains(&TitleTarget::Window)
+                    && satisfied.contains(&TitleTarget::Tab))
+        }
+        TitleTarget::Window => {
+            satisfied.contains(&TitleTarget::Window)
+                || satisfied.contains(&TitleTarget::Both)
+        }
+        TitleTarget::Tab => {
+            satisfied.contains(&TitleTarget::Tab)
+                || satisfied.contains(&TitleTarget::Both)
+        }
+    }
+}
+
+/// Check if all possible targets have been satisfied
+pub fn all_targets_satisfied(satisfied: &std::collections::HashSet<TitleTarget>) -> bool {
+    // All targets are satisfied when we have window and tab covered
+    satisfied.contains(&TitleTarget::Both)
+        || (satisfied.contains(&TitleTarget::Window)
+            && satisfied.contains(&TitleTarget::Tab))
 }
 
 #[cfg(test)]
