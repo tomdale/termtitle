@@ -19,19 +19,16 @@ cp target/release/termtitle ~/.local/bin/  # or somewhere in your PATH
 Add the shell hook to your shell config:
 
 **Zsh** (`~/.zshrc`):
-
 ```zsh
 eval "$(termtitle hook zsh)"
 ```
 
 **Bash** (`~/.bashrc`):
-
 ```bash
 eval "$(termtitle hook bash)"
 ```
 
 **Fish** (`~/.config/fish/config.fish`):
-
 ```fish
 termtitle hook fish | source
 ```
@@ -39,13 +36,11 @@ termtitle hook fish | source
 ## Usage
 
 termtitle uses a rule-based system to determine titles. Rules are evaluated in
-order, and the first match wins. Each rule type detects specific conditions
-(project files, git repos, environment variables) and provides template
-variables for formatting the title.
+order, and the first match wins.
 
-> **Note:** termtitle uses OSC (Operating System Command) escape sequences for
-> setting terminal titles. These work in most modern terminal emulators
-> including iTerm2, Terminal.app, Windows Terminal, and others.
+> **Note:** termtitle uses OSC escape sequences for setting terminal titles.
+> These work in most modern terminal emulators including iTerm2, Terminal.app,
+> Windows Terminal, and others.
 
 ### Commands
 
@@ -72,147 +67,243 @@ termtitle config --path   # Print config file path
 Configuration is stored at `~/.config/termtitle/config.toml`:
 
 ```toml
-# Timeout for shell_command rules (milliseconds)
-shell_timeout_ms = 500
-
-# Title when no rules match
-fallback_title = "{dir}"
-
-# Default targets when rule doesn't specify
-# Options: "window", "tab", "both"
-default_targets = ["both"]
+shell_timeout_ms = 500      # Timeout for shell_command rules (milliseconds)
+fallback_title = "{dir}"    # Title when no rules match
+default_targets = ["both"]  # Options: "window", "tab", "both"
 
 # Rules are evaluated in order, first match wins
-
-# Node.js projects (type inferred from .json extension)
 [[rules]]
 filename = "package.json"
 path = "name"
-# search = "up" is the default, searches parent directories
 
-# Rust projects (type inferred from .toml extension)
 [[rules]]
 filename = "Cargo.toml"
 path = "package.name"
 
 [[rules]]
-type = "git_repo"
+type = "git"
 template = "{repo}:{branch}"
-
-[[rules]]
-type = "directory_name"
-search = "current"  # only check current directory
-```
-
-Edit the config:
-
-```bash
-termtitle config --edit
 ```
 
 ## Rule Types
 
+Each rule type detects specific conditions and provides template variables.
+
 ### Structured Files (JSON/TOML)
 
-Read values from JSON or TOML files. The `type` can be omitted when it can be
-inferred from the filename extension (`.json` → `"json"`, `.toml` → `"toml"`):
+Read values from JSON or TOML files. Type is inferred from extension when omitted.
 
 ```toml
-# Node.js projects (type inferred from .json extension)
 [[rules]]
 filename = "package.json"
-path = "name"
-template = "{value}"  # Variables: {value}, {name} (alias)
+path = "name"                    # Single value → {value} or {name}
+template = "{name}"
 
-# Rust projects (type inferred from .toml extension)
 [[rules]]
 filename = "Cargo.toml"
 path = "package.name"
-template = "{value}"
-
-# React Native app display name
-[[rules]]
-filename = "app.json"
-path = "displayName"
-template = "{value}"
-
-# Python projects
-[[rules]]
-filename = "pyproject.toml"
-path = "project.name"
-template = "{value}"
-
-# Explicit type (optional when extension matches)
-[[rules]]
-type = "json"
-filename = "custom-config.json"
-path = "app.title"
 ```
 
-The `search` option controls where to look for files:
-- `search = "up"` (default) — search current directory and all parent directories
-- `search = "current"` — only check the current directory
-
-### Git Repository
-
-Detect git repos and extract repo name and branch:
+**Multiple values with `paths`:**
 
 ```toml
 [[rules]]
-type = "git_repo"
-include_branch = true  # default
-template = "{repo}:{branch}"  # Variables: {repo}, {branch}
+filename = "package.json"
+paths = ["name", "version"]      # Creates {name} and {version}
+template = "{name}{ v{version}}" # Use conditional for optional version
 ```
 
-### Directory Name
+With `paths`, all specified paths must exist for the rule to match (unless used
+in conditional segments).
 
-Use the current directory name as the title:
+**Search modes:**
+- `search = "up"` (default) — search current and parent directories
+- `search = "current"` — only current directory
+- `search = "parent"` — skip current, search parents only
+
+### Git Repository
+
+```toml
+[[rules]]
+type = "git"
+template = "{repo}:{branch}"
+```
+
+Variables: `{repo}`, `{branch}`, `{commit}`, `{status}` (shows `*` if dirty),
+`{remote}`, `{upstream}`
+
+### Directory Name
 
 ```toml
 [[rules]]
 type = "directory_name"
 search = "current"
-template = "{dir}"  # Variables: {dir}
+template = "{dir}"
 ```
 
 ### File Exists
-
-Match when a specific file exists, optionally reading its content:
 
 ```toml
 [[rules]]
 type = "file_exists"
 filename = ".termtitle"
-use_content = true  # Read first line into {content}
-template = "{content}"  # Variables: {dir}, {filename}, {content}
+use_content = true               # Read first line into {content}
+template = "{content}"
 ```
 
-### Environment Variable
+Variables: `{dir}`, `{filename}`, `{content}` (if `use_content = true`)
 
-Use environment variable values:
+**Glob pattern matching:**
+
+Use glob patterns to match files dynamically. When a pattern matches, the `{match}` variable contains the matched portion without extension:
+
+```toml
+[[rules]]
+type = "file_exists"
+filename = "*.xcodeproj"
+template = "{match}"             # Shows "MyApp" for "MyApp.xcodeproj"
+```
+
+Variables:
+- `{match}` — matched portion without extension (e.g., `"MyApp"` from `"MyApp.xcodeproj"`)
+- `{filename}` — original pattern (e.g., `"*.xcodeproj"`)
+- `{dir}` — directory name
+
+Exact filenames (no wildcards) still work for backward compatibility.
+
+### Environment Variable
 
 ```toml
 [[rules]]
 type = "env_var"
 env_name = "PROJECT_NAME"
-template = "{value}"  # Variables: {value}
+template = "{value}"
 ```
 
 ### Shell Command
-
-Run a shell command and use its output:
 
 ```toml
 [[rules]]
 type = "shell_command"
 command = "basename $(pwd)"
-timeout_ms = 200  # Override global timeout
-template = "{value}"  # Variables: {value}
+timeout_ms = 200                 # Override global timeout
+template = "{value}"
 ```
 
-## Advanced Features
+## Template Syntax
 
-### Title Targets
+Templates use `{variable}` placeholders that are replaced with values from rule
+providers.
+
+### Basic Variables
+
+```toml
+template = "{name}"              # Simple variable
+template = "{repo}:{branch}"     # Multiple variables
+```
+
+### Fallback Values
+
+Use `{var:fallback}` to provide a default when the variable is missing:
+
+```toml
+template = "{env:production}"    # Shows "production" if env is unset
+```
+
+### Conditional Segments
+
+Use `{ segment }` (space after opening brace) to hide content when variables are
+missing. If any variable in the segment lacks a fallback, the entire segment
+disappears:
+
+```toml
+template = "{name}{ v{version}}{ by {author}}"
+#          ^required  ^optional    ^optional
+```
+
+Output examples:
+- All present: `"myapp v1.0.0 by Tom"`
+- No author: `"myapp v1.0.0"`
+- No version or author: `"myapp"`
+
+### Format Modifiers
+
+Apply transformations using `{var|modifier}` or `{var|modifier:arg}`:
+
+| Modifier | Arguments | Example | Result |
+|----------|-----------|---------|--------|
+| `truncate` | max length | `{name\|truncate:20}` | `"very-long-name-he..."` |
+| `upper` | none | `{branch\|upper}` | `"MAIN"` |
+| `lower` | none | `{name\|lower}` | `"myapp"` |
+| `title` | none | `{name\|title}` | `"My App"` |
+| `icon` | value=symbol map | `{status\|icon:ok=✓,fail=✗}` | `"✓"` |
+| `prefix` | string | `{branch\|prefix:[}` | `"[main"` |
+| `suffix` | string | `{branch\|suffix:]}` | `"main]"` |
+| `basename` | none | `{dir\|basename}` | `"project"` |
+| `dirname` | none | `{path\|dirname}` | `"/home/user"` |
+| `ext` | none | `{file\|ext}` | `"rs"` |
+| `stem` | none | `{file\|stem}` | `"main"` |
+| `parent` | depth (default 1) | `{dir\|parent:2}` | grandparent name |
+
+Modifiers can be chained: `{dir|basename|upper}` → `"PROJECT"`
+
+## Compound Rules
+
+Compound rules merge multiple providers into a single title, combining data from
+different sources.
+
+```toml
+[[rules]]
+type = "compound"
+template = "{pkg.name}{ [{git.branch}]}"
+require_all = false              # At least one component must match (default)
+
+  [rules.components.pkg]
+  filename = "package.json"
+  path = "name"
+
+  [rules.components.git]
+  type = "git"
+```
+
+### How It Works
+
+- Each component is a nested rule configuration
+- Component names become variable prefixes: `{pkg.name}`, `{git.branch}`
+- With `require_all = false`: at least one component must match
+- With `require_all = true`: all components must match or rule is skipped
+
+### Multiple Values from One File
+
+Use `paths` (plural) to extract multiple values:
+
+```toml
+[rules.components.pkg]
+filename = "package.json"
+paths = ["name", "version"]      # Creates {pkg.name} and {pkg.version}
+```
+
+### Component Search Modes
+
+Each component can have its own search mode, useful for monorepos:
+
+```toml
+[[rules]]
+type = "compound"
+template = "{workspace.name} → {project.name}"
+
+  [rules.components.workspace]
+  filename = "package.json"
+  path = "name"
+  search = "parent"              # Find workspace root
+
+  [rules.components.project]
+  filename = "package.json"
+  path = "name"
+  search = "current"             # Current package only
+```
+
+## Title Targets
 
 termtitle can set different terminal title elements:
 
@@ -222,69 +313,121 @@ termtitle can set different terminal title elements:
 | `tab` | Tab/icon name | OSC 1 |
 | `both` | Both window and tab | OSC 0 |
 
-Specify targets per rule:
+Rules continue evaluating until all targets are satisfied:
 
 ```toml
-[[rules]]
-filename = "package.json"
-path = "name"
-template = "{name}"
-targets = ["tab"]  # Only set tab title
-```
-
-### Multi-Target Continuation
-
-Rules continue evaluating until all targets are satisfied. This lets you set
-different titles for different targets:
-
-```toml
-# Concise name in tab
+# Short name in tab
 [[rules]]
 filename = "package.json"
 path = "name"
 template = "{name}"
 targets = ["tab"]
 
-# Detailed context in window
+# Full context in window
 [[rules]]
-type = "git_repo"
+type = "git"
 template = "{repo}:{branch}"
 targets = ["window"]
 ```
 
-### Compound Rules
+## Examples
 
-Combine multiple providers into a single title:
+### Web Development
+
+```toml
+# Package name in tab, git context in window
+[[rules]]
+filename = "package.json"
+path = "name"
+targets = ["tab"]
+
+[[rules]]
+type = "git"
+template = "{repo}:{branch}"
+targets = ["window"]
+```
+
+### Microservices with Environment
 
 ```toml
 [[rules]]
 type = "compound"
-name = "project-with-branch"
-template = "{pkg.value} [{git.branch}]"
-require_all = false  # Allow partial matches
+template = "{pkg.name}{ • {env:dev}}"
+require_all = false
 
   [rules.components.pkg]
   filename = "package.json"
   path = "name"
 
-  [rules.components.git]
-  type = "git_repo"
-  include_branch = true
+  [rules.components.env]
+  type = "env_var"
+  env_name = "NODE_ENV"
 ```
 
-Component variables are namespaced: `{componentname.variable}`. With
-`require_all = false`, missing components result in empty strings. With
-`require_all = true`, the entire rule is skipped if any component fails.
+### Monorepo (Workspace + Package)
 
-### Custom Project Markers
+```toml
+[[rules]]
+type = "compound"
+template = "{workspace.name} → {project.name}"
+require_all = false
 
-For projects without standard manifests, create a `.termtitle` marker file:
+  [rules.components.workspace]
+  filename = "package.json"
+  path = "name"
+  search = "parent"
+
+  [rules.components.project]
+  filename = "package.json"
+  path = "name"
+  search = "current"
+```
+
+### Git with Dirty Indicator
+
+```toml
+[[rules]]
+type = "git"
+template = "{repo}:{branch}{status}"  # Shows * when dirty
+```
+
+### Version-Tagged Project
+
+```toml
+[[rules]]
+filename = "package.json"
+paths = ["name", "version"]
+template = "{name}{ v{version}}"
+```
+
+### Multi-Language Detection
+
+```toml
+[[rules]]
+filename = "package.json"
+path = "name"
+template = "{name} [Node]"
+
+[[rules]]
+filename = "Cargo.toml"
+path = "package.name"
+template = "{value} [Rust]"
+
+[[rules]]
+filename = "pyproject.toml"
+path = "project.name"
+template = "{value} [Python]"
+
+[[rules]]
+type = "git"
+template = "{repo}"
+```
+
+### Custom Project Marker
 
 ```bash
 echo "my-project" > ~/Code/my-project/.termtitle
 ```
-
-Then configure a rule to read it:
 
 ```toml
 [[rules]]
@@ -294,16 +437,46 @@ use_content = true
 template = "{content}"
 ```
 
-### Inspect Current Directory
+### DevOps/Infrastructure
 
-The `inspect` command shows what title would be set and why:
+```toml
+[[rules]]
+type = "file_exists"
+filename = "main.tf"
+template = "{dir} [Terraform]"
 
-```bash
-termtitle inspect
+[[rules]]
+filename = "Chart.yaml"
+path = "name"
+template = "{value} [Helm]"
 ```
 
-Output shows the matched rule, resolved variables, and final title for each
-target.
+### Fallback Chain Pattern
+
+When you need strict matching with graceful fallback:
+
+```toml
+# First: try with all fields (strict)
+[[rules]]
+filename = "package.json"
+paths = ["name", "version", "author"]
+template = "{name} v{version} by {author}"
+
+# Fallback: just name and version
+[[rules]]
+filename = "package.json"
+paths = ["name", "version"]
+template = "{name} v{version}"
+```
+
+Or use conditional segments for the same effect in one rule:
+
+```toml
+[[rules]]
+filename = "package.json"
+paths = ["name", "version", "author"]
+template = "{name} v{version}{ by {author}}"
+```
 
 ## License
 
