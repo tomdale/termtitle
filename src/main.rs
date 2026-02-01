@@ -1,4 +1,4 @@
-//! termtitle - Intelligently sets terminal window/tab/session titles based on configurable rules.
+//! termtitle - Intelligently sets terminal window/tab titles based on configurable rules.
 
 mod config;
 mod osc;
@@ -11,7 +11,7 @@ use std::env;
 use std::path::PathBuf;
 
 use config::Config;
-use osc::{set_titles, TitleTarget};
+use osc::TitleTarget;
 
 #[derive(Parser)]
 #[command(name = "termtitle")]
@@ -26,7 +26,7 @@ struct Cli {
 enum Commands {
     /// Output shell hook code for integration
     Hook {
-        /// Shell type (currently only zsh is supported)
+        /// Shell type (zsh, bash, or fish)
         shell: String,
     },
     /// Apply title based on rules
@@ -69,11 +69,6 @@ enum SetTarget {
     },
     /// Set both window and tab title (OSC 0)
     Both {
-        /// The title to set
-        value: String,
-    },
-    /// Set iTerm2 session name
-    Session {
         /// The title to set
         value: String,
     },
@@ -140,14 +135,31 @@ fn cmd_apply(verbose: bool) {
 
     let result = rules::evaluate(&config, &cwd);
 
-    let output = set_titles(&result.targets, &result.title);
-    print!("{}", output);
+    // Generate OSC sequences for each target separately
+    for (target, title) in &result.target_titles {
+        print!("{}", osc::set_title(*target, title));
+    }
 
     if verbose {
-        eprintln!(
-            "Set title: \"{}\" (rule: {}, dir: {})",
-            result.title, result.matched_rule, result.matched_dir
-        );
+        eprintln!("First matched rule: {}, dir: {}", result.first_matched_rule, result.first_matched_dir);
+        eprintln!("\nTargets set:");
+
+        // Show each target with its title and source rule (when available)
+        for (target, title) in &result.target_titles {
+            #[cfg(debug_assertions)]
+            {
+                if let Some(source) = result.target_sources.get(target) {
+                    eprintln!("  {:?}: \"{}\" (from rule: {})", target, title, source);
+                } else {
+                    eprintln!("  {:?}: \"{}\"", target, title);
+                }
+            }
+
+            #[cfg(not(debug_assertions))]
+            {
+                eprintln!("  {:?}: \"{}\"", target, title);
+            }
+        }
     }
 }
 
@@ -245,21 +257,133 @@ fn cmd_inspect() {
             print!(" [in {}]", dir);
         }
         println!();
+
+        // Show compound rule component details
+        if let Some(ref components) = result.component_details {
+            for component in components {
+                let component_status = if component.matched { "✓" } else { "✗" };
+                println!(
+                    "    {} Component '{}': {}",
+                    component_status,
+                    component.name,
+                    if component.matched { "matched" } else { "no match" }
+                );
+                if let Some(ref vars) = component.vars {
+                    for (key, value) in vars {
+                        println!("        {}.{} = \"{}\"", component.name, key, value);
+                    }
+                }
+            }
+        }
     }
 
     println!();
 
     // Show what would actually be set
     let eval_result = rules::evaluate(&config, &cwd);
-    println!("Would set title: \"{}\"", eval_result.title);
-    println!(
-        "Targets: {:?}",
-        eval_result
-            .targets
-            .iter()
-            .map(|t| format!("{:?}", t))
-            .collect::<Vec<_>>()
-    );
+    println!("Active Result:");
+    println!("  First matched rule: {}", eval_result.first_matched_rule);
+    println!("  First matched dir: {}", eval_result.first_matched_dir);
+
+    // Show if this is a compound rule and which components matched
+    if eval_result.is_compound() {
+        let components = eval_result.get_matched_components();
+        println!("  Compound rule components: {}", components.join(", "));
+    }
+
+    // Show template variables used
+    let vars = eval_result.vars();
+    if !vars.is_empty() {
+        println!("  Template variables:");
+        let mut sorted_vars: Vec<_> = vars.iter().collect();
+        sorted_vars.sort_by_key(|(k, _)| *k);
+        for (key, value) in sorted_vars {
+            println!("    {} = \"{}\"", key, value);
+        }
+    }
+    println!();
+
+    println!("Title by Target:");
+    for (target, title) in &eval_result.target_titles {
+        print!("  {:?}: \"{}\"", target, title);
+
+        #[cfg(debug_assertions)]
+        if let Some(source) = eval_result.target_sources.get(target) {
+            print!(" (from rule: {})", source);
+        }
+        println!();
+    }
+
+    // Show multi-target continuation behavior
+    println!();
+    println!("Evaluation Flow:");
+    let mut satisfied_targets = std::collections::HashSet::new();
+    for (idx, rule_config) in config.rules.iter().enumerate() {
+        let rule_name = rule_config.name.clone()
+            .or_else(|| rule_config.rule_type.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let rule_targets = config.parse_targets(rule_config.targets.as_ref());
+
+        // Find if this rule matched
+        let matched = results.get(idx).map(|r| r.matched).unwrap_or(false);
+
+        if matched {
+            // Filter to unsatisfied targets
+            let unsatisfied: Vec<_> = rule_targets.iter()
+                .filter(|t| !is_target_satisfied(**t, &satisfied_targets))
+                .collect();
+
+            if unsatisfied.is_empty() {
+                println!("  [{}] {}: matched but all targets already satisfied, skipped", idx, rule_name);
+            } else {
+                println!("  [{}] {}: matched, sets {:?}", idx, rule_name, unsatisfied);
+
+                // Mark targets as satisfied
+                for target in &rule_targets {
+                    match target {
+                        crate::osc::TitleTarget::Both => {
+                            satisfied_targets.insert(crate::osc::TitleTarget::Both);
+                            satisfied_targets.insert(crate::osc::TitleTarget::Window);
+                            satisfied_targets.insert(crate::osc::TitleTarget::Tab);
+                        }
+                        _ => {
+                            satisfied_targets.insert(*target);
+                        }
+                    }
+                }
+
+                // Check if all targets are now satisfied
+                if all_targets_satisfied(&satisfied_targets) {
+                    println!("  -> All targets satisfied, evaluation stops");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// Helper functions for target satisfaction checking
+fn is_target_satisfied(target: crate::osc::TitleTarget, satisfied: &std::collections::HashSet<crate::osc::TitleTarget>) -> bool {
+    use crate::osc::TitleTarget;
+    match target {
+        TitleTarget::Both => {
+            satisfied.contains(&TitleTarget::Both)
+                || (satisfied.contains(&TitleTarget::Window) && satisfied.contains(&TitleTarget::Tab))
+        }
+        TitleTarget::Window => {
+            satisfied.contains(&TitleTarget::Window) || satisfied.contains(&TitleTarget::Both)
+        }
+        TitleTarget::Tab => {
+            satisfied.contains(&TitleTarget::Tab) || satisfied.contains(&TitleTarget::Both)
+        }
+    }
+}
+
+fn all_targets_satisfied(satisfied: &std::collections::HashSet<crate::osc::TitleTarget>) -> bool {
+    use crate::osc::TitleTarget;
+    // All targets are satisfied when we have window and tab covered
+    satisfied.contains(&TitleTarget::Both)
+        || (satisfied.contains(&TitleTarget::Window) && satisfied.contains(&TitleTarget::Tab))
 }
 
 /// Directly set a terminal title
@@ -268,7 +392,6 @@ fn cmd_set(target: SetTarget) {
         SetTarget::Window { value } => (TitleTarget::Window, value),
         SetTarget::Tab { value } => (TitleTarget::Tab, value),
         SetTarget::Both { value } => (TitleTarget::Both, value),
-        SetTarget::Session { value } => (TitleTarget::Session, value),
     };
 
     let output = osc::set_title(title_target, &value);

@@ -1,9 +1,7 @@
 //! OSC (Operating System Command) escape sequences for setting terminal titles.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-
 /// Target for setting terminal title
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TitleTarget {
     /// Window title only (OSC 2)
     Window,
@@ -11,8 +9,6 @@ pub enum TitleTarget {
     Tab,
     /// Both window and tab (OSC 0)
     Both,
-    /// iTerm2 session name (proprietary)
-    Session,
 }
 
 impl TitleTarget {
@@ -22,7 +18,6 @@ impl TitleTarget {
             "window" => Some(TitleTarget::Window),
             "tab" => Some(TitleTarget::Tab),
             "both" => Some(TitleTarget::Both),
-            "session" => Some(TitleTarget::Session),
             _ => None,
         }
     }
@@ -34,22 +29,7 @@ pub fn set_title(target: TitleTarget, title: &str) -> String {
         TitleTarget::Window => format!("\x1b]2;{}\x07", title),
         TitleTarget::Tab => format!("\x1b]1;{}\x07", title),
         TitleTarget::Both => format!("\x1b]0;{}\x07", title),
-        TitleTarget::Session => {
-            // iTerm2 proprietary escape sequence for session name
-            // Uses SetUserVar with base64-encoded value
-            let encoded = BASE64.encode(title.as_bytes());
-            format!("\x1b]1337;SetUserVar=termtitle={}\x07", encoded)
-        }
     }
-}
-
-/// Generate escape sequences for multiple targets
-pub fn set_titles(targets: &[TitleTarget], title: &str) -> String {
-    targets
-        .iter()
-        .map(|t| set_title(*t, title))
-        .collect::<Vec<_>>()
-        .join("")
 }
 
 /// Reset title to empty (let terminal use default)
@@ -60,6 +40,15 @@ pub fn reset_title(target: TitleTarget) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Generate escape sequences for multiple targets (test helper)
+    fn set_titles(targets: &[TitleTarget], title: &str) -> String {
+        targets
+            .iter()
+            .map(|t| set_title(*t, title))
+            .collect::<Vec<_>>()
+            .join("")
+    }
 
     #[test]
     fn test_window_title() {
@@ -77,13 +66,6 @@ mod tests {
     fn test_both_title() {
         let result = set_title(TitleTarget::Both, "test");
         assert_eq!(result, "\x1b]0;test\x07");
-    }
-
-    #[test]
-    fn test_session_title() {
-        let result = set_title(TitleTarget::Session, "test");
-        // "test" base64 encoded is "dGVzdA=="
-        assert_eq!(result, "\x1b]1337;SetUserVar=termtitle=dGVzdA==\x07");
     }
 
     #[test]
