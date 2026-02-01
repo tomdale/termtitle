@@ -1,12 +1,12 @@
 //! Rule type implementations (providers).
 
-pub mod cargo_toml;
 pub mod directory_name;
+pub mod env_var;
 pub mod file_exists;
 pub mod git;
-pub mod package_json;
+pub mod path_expr;
 pub mod shell_command;
-pub mod env_var;
+pub mod structured_file;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,29 +20,29 @@ pub struct ProviderResult {
     pub vars: HashMap<String, String>,
 }
 
-/// Scope for rule evaluation
+/// Search mode for rule evaluation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
+pub enum Search {
     /// Only check current directory
     Current,
     /// Walk up the directory tree
-    Ancestors,
+    Up,
 }
 
-impl Scope {
+impl Search {
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
-            "current" => Scope::Current,
-            _ => Scope::Ancestors,
+            "current" => Search::Current,
+            _ => Search::Up,
         }
     }
 }
 
-/// Walk directories according to scope, starting from the given path
-pub fn walk_dirs(start: &Path, scope: Scope) -> Vec<std::path::PathBuf> {
-    match scope {
-        Scope::Current => vec![start.to_path_buf()],
-        Scope::Ancestors => {
+/// Walk directories according to search mode, starting from the given path
+pub fn walk_dirs(start: &Path, search: Search) -> Vec<std::path::PathBuf> {
+    match search {
+        Search::Current => vec![start.to_path_buf()],
+        Search::Up => {
             let mut dirs = Vec::new();
             let mut current = Some(start.to_path_buf());
             while let Some(dir) = current {
